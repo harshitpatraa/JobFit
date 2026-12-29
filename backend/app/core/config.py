@@ -9,7 +9,10 @@ class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     log_level: str = "INFO"
     max_upload_mb: int = 5
-    cors_origins: list[str] = ["http://localhost:5173"]
+    cors_origins: list[str] = [
+        "http://localhost:5173",
+        "https://jobfit-1-x88w.onrender.com"
+        ]
     embedding_backend: str = "auto"  # auto | minilm | tfidf
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     max_jd_chars: int = 20000
