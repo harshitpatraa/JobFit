@@ -1,0 +1,44 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html { background: #000; scroll-behavior: smooth; }
+body { @apply bg-black text-zinc-100 antialiased; font-feature-settings: "ss01", "cv11"; }
+::selection { background: #fff; color: #000; }
+:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 0.5rem; }
+textarea, input { font: inherit; }
+
+@layer components {
+  .card { @apply rounded-2xl border border-ink-line bg-ink-card; }
+  .glass { @apply rounded-2xl border border-white/10 bg-white/[0.03] backdrop-blur-xl; }
+  .chip { @apply inline-flex items-center rounded-full border border-ink-line bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-300; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition duration-200 disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-white text-black hover:bg-zinc-200 hover:shadow-glow; }
+  .btn-ghost { @apply btn border border-ink-line bg-white/[0.03] text-zinc-200 hover:border-white/30 hover:bg-white/[0.07]; }
+  /* grayscale gradient border */
+  .g-border { position: relative; }
+  .g-border::before {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
+    background: linear-gradient(160deg, #4a4a4a, #141414 38%, #2c2c2c 75%, #0c0c0c);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude;
+  }
+}
+
+/* hero scan animation */
+@keyframes beam { 0% { top: 0; opacity: 0; } 4% { opacity: 1; } 96% { opacity: 1; } 100% { top: 100%; opacity: 0; } }
+@keyframes lit {
+  0% { box-shadow: 0 0 0 1px transparent; background: transparent; }
+  4%, 88% { box-shadow: 0 0 0 1px rgba(255,255,255,.5); background: rgba(255,255,255,.12); }
+  100% { box-shadow: 0 0 0 1px transparent; background: transparent; }
+}
+@keyframes floaty { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+.beam { animation: beam 6s linear infinite; }
+.hl { border-radius: 4px; padding: 0 3px; margin: 0 -3px; animation: lit 6s linear infinite both; }
+.floaty { animation: floaty 7s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .beam, .floaty { animation: none; }
+  .beam { display: none; }
+  .hl { animation: none; box-shadow: 0 0 0 1px rgba(255,255,255,.5); background: rgba(255,255,255,.12); }
+}
