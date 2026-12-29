@@ -4,7 +4,7 @@ FastAPI service that extracts text from resumes (PDF / DOCX / TXT / MD), parses 
 
 ## Run locally (two terminals)
 ```bash
-# 1) backend  → http://localhost:8000/docs
+# 1) backend  → https://jobfit-ai-pr4n.onrender.com
 cd backend && python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt && cp .env.example .env
 uvicorn app.main:app --reload          # SQLite tables are created automatically in development
