@@ -9,7 +9,7 @@ export function apiBase(raw?: string): string {
   return /\/api\/v1$/.test(abs) ? abs : `${abs}/api/v1`;
 }
 const BASE: string = apiBase(import.meta.env.VITE_API_URL);
-const http = axios.create({ baseURL: BASE, timeout: 120_000 });
+const http = axios.create({ baseURL: BASE, timeout: 300_000 });
 
 // ---- auth token (kept in localStorage; see README for the XSS trade-off vs httpOnly cookies) ----
 const KEY = "ra_token";
