@@ -51,6 +51,9 @@ export function toApiError(e: unknown): ApiError {
     return { code: "http_" + err.response.status, message: `Request failed (${err.response.status}).` };
   }
   if (err.code === "ECONNABORTED") return { code: "timeout", message: "The request took too long. Try again." };
+  const base = err.config?.baseURL ?? BASE;
+  if (/^https?:\/\//i.test(base))  // deployed: the browser can't tell "down" from "blocked by CORS", so name both
+    return { code: "network", message: `Can't reach the server at ${new URL(base).origin}. If it's on free hosting it may be waking up, so wait a minute and try again. If it keeps failing, check that the backend is running and that its FRONTEND_URL / CORS_ORIGINS match this site's address.` };
   return { code: "network", message: "Can't reach the server. Is the backend running on port 8000?" };
 }
 
@@ -121,3 +124,9 @@ export const listHistory = () => http.get<HistoryItem[]>("/history").then((r) =>
 export const getSaved = (id: number) => http.get<SavedAnalysis>(`/history/${id}`).then((r) => r.data);
 export const deleteSaved = (id: number) => http.delete(`/history/${id}`).then((r) => r.data);
 export const compareSaved = (base: number, other: number) => http.get<Comparison>("/history/compare", { params: { base, other } }).then((r) => r.data);
+
+/** Free hosts put idle servers to sleep. Poking /health as soon as the page opens starts the wake-up early. */
+export function wakeBackend(): void {
+  if (!/^https?:\/\//i.test(BASE)) return; // local dev uses the Vite proxy
+  fetch(new URL("/health", BASE).href, { mode: "no-cors", cache: "no-store" }).catch(() => undefined);
+}

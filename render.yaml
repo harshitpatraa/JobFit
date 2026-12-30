@@ -1,4 +1,4 @@
-# Render Blueprint: New > Blueprint > pick this repo. After the first deploy fill in the 3 values marked "sync: false"
+# Render Blueprint: New > Blueprint > pick this repo. After the first deploy fill in the values marked "sync: false"
 # (Render asks for them), then redeploy the frontend once the backend URL is known. See README "Deploy on Render".
 databases:
   - name: resume-db
@@ -32,8 +32,6 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: FRONTEND_URL          # e.g. https://resume-analyzer-web.onrender.com
-        sync: false
-      - key: CORS_ORIGINS          # JSON list, e.g. ["https://resume-analyzer-web.onrender.com"]
         sync: false
 
   - type: web

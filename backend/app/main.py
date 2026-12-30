@@ -27,7 +27,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title=settings.app_name, version="0.5.0", lifespan=lifespan,
               description="Resume parsing, ATS scoring and job-description matching, and LLM-powered AI features (Gemini by default).")
-app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
+app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
 

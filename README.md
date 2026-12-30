@@ -29,7 +29,7 @@ The backend container runs `alembic upgrade head` on start. The app refuses to b
 - Root directory `backend`, runtime Python, build `pip install -r requirements.txt`
 - Start: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"`
 - Environment: `APP_ENV=production`, `JWT_SECRET` (32+ random characters), `DATABASE_URL` (your Render Postgres connection string; the `postgres://` form is accepted), `EMBEDDING_BACKEND=tfidf`, `PYTHON_VERSION=3.12.8`, `GEMINI_API_KEY`
-- `FRONTEND_URL=https://<your-frontend>.onrender.com` and `CORS_ORIGINS=["https://<your-frontend>.onrender.com"]` (a JSON list; without this the browser blocks every call)
+- `FRONTEND_URL=https://<your-frontend>.onrender.com` (this alone is enough: the backend automatically allows that address). `CORS_ORIGINS` is optional and accepts a JSON list, a comma-separated list, or one URL; trailing slashes are ignored.
 
 **Frontend: Static Site**
 - Root directory `frontend`, build `npm install && npm run build`, publish directory `dist`
@@ -38,7 +38,7 @@ The backend container runs `alembic upgrade head` on start. The app refuses to b
 
 **Troubleshooting**
 - *"Not Found" or "couldn't find its API" on upload:* `VITE_API_URL` is missing or was set after the last build. Set it and redeploy the frontend.
-- *Browser console shows a CORS error:* `CORS_ORIGINS` doesn't exactly match the frontend address (https, no trailing slash).
+- *"Can't reach the server at https://...":* open `https://<your-backend>.onrender.com/health` in a browser tab. If it shows `{"status":"ok"}` the backend is fine, so check `FRONTEND_URL` matches the frontend's address exactly (a CORS error will also appear in the browser console). If it times out, wait a minute (free services sleep). If it shows an error page, open the backend's **Logs** tab: it crashed on startup, usually a missing `DATABASE_URL` / `JWT_SECRET` or a failed migration.
 - *First request after a quiet spell takes ~a minute:* free web services sleep when idle.
 - Check the current limits of Render's free tiers (sleeping, database lifetime) before relying on them.
 - With no SMTP configured, verification and reset links are written to the backend's **Logs** tab instead of being emailed.

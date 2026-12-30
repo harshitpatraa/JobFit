@@ -1,7 +1,9 @@
+import json
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -9,7 +11,7 @@ class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     log_level: str = "INFO"
     max_upload_mb: int = 5
-    cors_origins: list[str] = ["http://localhost:5173"]
+    cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:5173"]  # JSON list, comma list, or one URL
     embedding_backend: str = "auto"  # auto | minilm | tfidf
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     max_jd_chars: int = 20000
@@ -35,6 +37,22 @@ class Settings(BaseSettings):
     mail_from: str = "Resume Analyzer <no-reply@localhost>"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_origins(cls, v):
+        """Accept '["https://a.com"]', 'https://a.com,https://b.com' or 'https://a.com'; drop blanks and trailing slashes
+        (browsers send the Origin header without one, so 'https://a.com/' would never match)."""
+        if isinstance(v, str):
+            v = v.strip()
+            v = json.loads(v) if v.startswith("[") else v.split(",")
+        return [o.strip().rstrip("/") for o in v if o and o.strip()]
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        """CORS list plus the frontend's own address, so setting FRONTEND_URL alone is enough."""
+        fe = self.frontend_url.strip().rstrip("/")
+        return [*self.cors_origins, fe] if fe and fe not in self.cors_origins else list(self.cors_origins)
 
     @field_validator("database_url")
     @classmethod

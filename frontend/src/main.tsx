@@ -5,8 +5,11 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";
 import "./index.css";
+import { wakeBackend } from "./lib/api";
 import { AuthProvider } from "./lib/AuthContext";
 import { ResumeProvider } from "./lib/ResumeContext";
+
+wakeBackend();
 
 const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
 
