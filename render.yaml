@@ -31,6 +31,10 @@ services:
         value: tfidf
       - key: GEMINI_API_KEY
         sync: false
+      - key: LLM_MODEL             # optional: pin a model (blank = automatic)
+        sync: false
+      - key: LLM_FALLBACK_MODEL    # optional: used when LLM_MODEL stays overloaded
+        sync: false
       - key: FRONTEND_URL          # e.g. https://resume-analyzer-web.onrender.com
         sync: false
 

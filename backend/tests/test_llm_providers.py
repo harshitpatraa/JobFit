@@ -34,7 +34,7 @@ class FakeModels:
 
 def provider(models, **kw):
     client = SimpleNamespace(aio=SimpleNamespace(models=models))
-    return GeminiProvider("k", kw.pop("model", "gemini-test"), 1000, 30, client=client, **kw)
+    return GeminiProvider("k", kw.pop("model", "gemini-test"), 1000, 30, client=client, retry_delays=(0, 0), **kw)
 
 
 def ok(text="hello"):
@@ -191,7 +191,7 @@ class SwitchingModels:
 
 
 def blank_model_provider(models):
-    return GeminiProvider("k", "gemini-2.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)), explicit_model=False)
+    return GeminiProvider("k", "gemini-2.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)), explicit_model=False, retry_delays=(0, 0))
 
 
 def test_blank_model_auto_switches_on_404_and_remembers():
@@ -211,7 +211,7 @@ def test_stream_also_auto_switches():
 
 def test_explicit_llm_model_is_never_overridden():
     m = SwitchingModels()
-    p = GeminiProvider("k", "gemini-2.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=m)), explicit_model=True)
+    p = GeminiProvider("k", "gemini-2.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=m)), explicit_model=True, retry_delays=(0, 0))
     with pytest.raises(LLMError, match="list_models"):
         run(p.complete("s", "u"))
     assert m.list_calls == 0 and m.used == ["gemini-2.5-flash"]
@@ -222,3 +222,159 @@ def test_auto_switch_gives_up_cleanly():
         run(blank_model_provider(SwitchingModels(list_fails=True)).complete("s", "u"))
     with pytest.raises(LLMError, match="list_models"):           # nothing usable on the key
         run(blank_model_provider(SwitchingModels(available=["gemini-embedding-001"])).complete("s", "u"))
+
+
+# ---------- overload (503): retry, then alternate model, then a friendly message ----------
+from app.core.errors import LLMBusy  # noqa: E402
+
+OVERLOADED = errors.ServerError(503, {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}})
+
+
+class FlakyModels:
+    """`bad` models always return 503; others work. `fail_first` makes the first N calls 503 regardless of model."""
+    def __init__(self, bad=(), fail_first=0, available=("gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite")):
+        self.bad, self.fail_first, self.available, self.used, self.list_calls = set(bad), fail_first, available, [], 0
+
+    def _maybe_fail(self, model):
+        self.used.append(model)
+        if len(self.used) <= self.fail_first or model in self.bad:
+            raise OVERLOADED
+
+    async def generate_content(self, *, model, contents, config):
+        self._maybe_fail(model)
+        return ok("recovered")
+
+    async def generate_content_stream(self, *, model, contents, config):
+        self._maybe_fail(model)
+
+        async def gen():
+            yield SimpleNamespace(text="A")
+            yield SimpleNamespace(text="B")
+        return gen()
+
+    async def list(self):
+        self.list_calls += 1
+
+        async def gen():
+            for n in self.available:
+                yield SimpleNamespace(name=f"models/{n}", supported_actions=["generateContent"])
+        return gen()
+
+
+def flaky(models, explicit):
+    return GeminiProvider("k", "gemini-3.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)),
+                          explicit_model=explicit, retry_delays=(0, 0))
+
+
+def test_brief_overload_is_retried_transparently():
+    m = FlakyModels(fail_first=2)
+    assert run(flaky(m, explicit=True).complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-3.5-flash"] * 3 and m.list_calls == 0
+
+
+def test_persistent_overload_switches_to_another_model_for_that_request_only():
+    m = FlakyModels(bad={"gemini-3.5-flash"})
+    p = flaky(m, explicit=False)
+    assert run(p.complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-3.5-flash"] * 3 + ["gemini-2.5-flash"]          # 1 try + 2 retries, then the alternate
+    assert p._model == "gemini-3.5-flash"                                     # not sticky: the primary may recover
+    m.used.clear()
+    run(p.complete("s", "u"))
+    assert m.used[0] == "gemini-3.5-flash"
+
+
+def test_explicit_model_is_not_swapped_and_user_gets_a_friendly_message():
+    m = FlakyModels(bad={"gemini-3.5-flash"})
+    with pytest.raises(LLMBusy, match="try again in a minute") as ei:
+        run(flaky(m, explicit=True).complete("s", "u"))
+    assert ei.value.status_code == 503 and ei.value.code == "llm_busy"
+    assert m.used == ["gemini-3.5-flash"] * 3 and m.list_calls == 0
+
+
+def test_everything_overloaded_ends_in_a_friendly_error_not_a_loop():
+    m = FlakyModels(bad={"gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"})
+    with pytest.raises(LLMBusy):
+        run(flaky(m, explicit=False).complete("s", "u"))
+    assert len(m.used) == 6  # (1 + 2 retries) on the primary, then (1 + 2) on the one alternate, then stop
+
+
+def test_rate_limit_is_not_retried():
+    err = errors.ClientError(429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+    m = FakeModels(exc=err)
+    with pytest.raises(LLMRateLimited):
+        run(provider(m).complete("s", "u"))
+    assert len(m.calls) == 1
+
+
+def test_stream_retries_only_before_the_first_chunk():
+    async def collect(models):
+        return [c async for c in flaky(models, explicit=True).stream("s", "u")]
+    assert run(collect(FlakyModels(fail_first=1))) == ["A", "B"]
+
+    class DiesMidStream(FlakyModels):
+        async def generate_content_stream(self, *, model, contents, config):
+            self.used.append(model)
+
+            async def gen():
+                yield SimpleNamespace(text="partial")
+                raise OVERLOADED
+            return gen()
+    m = DiesMidStream()
+    got: list[str] = []
+
+    async def drain():
+        async for c in flaky(m, explicit=True).stream("s", "u"):
+            got.append(c)
+    with pytest.raises(LLMBusy):
+        run(drain())
+    assert got == ["partial"] and len(m.used) == 1  # no retry, so no duplicated text for the reader
+
+
+# ---------- pinned model + named fallback ----------
+def pinned(models, fallback):
+    return GeminiProvider("k", "gemini-3.8-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)),
+                          explicit_model=True, retry_delays=(0, 0), fallback_model=fallback)
+
+
+def test_pinned_model_uses_the_named_fallback_when_overloaded():
+    m = FlakyModels(bad={"gemini-3.8-flash"})
+    assert run(pinned(m, "gemini-2.5-flash-lite").complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-3.8-flash"] * 3 + ["gemini-2.5-flash-lite"] and m.list_calls == 0  # no guessing, no listing
+
+
+def test_pinned_model_without_fallback_still_never_swaps():
+    m = FlakyModels(bad={"gemini-3.8-flash"})
+    with pytest.raises(LLMBusy):
+        run(pinned(m, None).complete("s", "u"))
+    assert set(m.used) == {"gemini-3.8-flash"}
+
+
+def test_fallback_also_overloaded_ends_politely_and_same_name_fallback_is_ignored():
+    m = FlakyModels(bad={"gemini-3.8-flash", "gemini-2.5-flash-lite"})
+    with pytest.raises(LLMBusy):
+        run(pinned(m, "gemini-2.5-flash-lite").complete("s", "u"))
+    assert len(m.used) == 6
+    assert pinned(FlakyModels(), "gemini-3.8-flash")._fallback is None
+
+
+def test_misspelled_fallback_gives_a_clear_error_and_does_not_rewrite_the_main_model():
+    class NoSuchFallback(FlakyModels):
+        async def generate_content(self, *, model, contents, config):
+            self.used.append(model)
+            if model == "gemini-3.8-flash":
+                raise OVERLOADED
+            raise NOT_FOUND
+    p = pinned(NoSuchFallback(), "gemini-typo")
+    with pytest.raises(LLMError, match="gemini-typo.*list_models"):
+        run(p.complete("s", "u"))
+    assert p._model == "gemini-3.8-flash"
+
+
+def test_factory_passes_the_fallback_through(monkeypatch):
+    s = get_settings()
+    factory._build.cache_clear()
+    for k, v in (("gemini_api_key", "x"), ("llm_provider", "gemini"), ("llm_model", "gemini-3.8-flash"), ("llm_fallback_model", "gemini-2.5-flash-lite")):
+        monkeypatch.setattr(s, k, v)
+    llm = factory.get_llm()
+    assert llm._model == "gemini-3.8-flash" and llm._explicit and llm._fallback == "gemini-2.5-flash-lite"
+    factory._build.cache_clear()

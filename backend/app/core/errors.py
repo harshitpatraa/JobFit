@@ -77,3 +77,9 @@ class ProviderNotConfigured(ResumeError):
 class UpstreamUnavailable(ResumeError):
     status_code = 502
     code = "upstream_unavailable"
+
+
+class LLMBusy(LLMError):
+    """The AI provider is temporarily overloaded; the user can simply retry."""
+    status_code = 503
+    code = "llm_busy"

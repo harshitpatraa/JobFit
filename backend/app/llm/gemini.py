@@ -1,9 +1,10 @@
 """Google Gemini provider (google-genai SDK). Implements the same two methods as every other provider."""
+import asyncio
 import logging
 import re
 from typing import Any, AsyncIterator
 
-from app.core.errors import LLMError, LLMNotConfigured, LLMRateLimited, ResumeError
+from app.core.errors import LLMBusy, LLMError, LLMNotConfigured, LLMRateLimited, ResumeError
 
 log = logging.getLogger(__name__)
 
@@ -11,6 +12,8 @@ log = logging.getLogger(__name__)
 # room for the visible answer. Asking for 3x headroom avoids truncated JSON without changing answer length.
 HEADROOM = 3
 HARD_CAP = 65_000
+OVERLOAD_CODES = {500, 502, 503, 504}   # transient server-side trouble worth retrying
+RETRY_DELAYS = (1.5, 4.0)               # seconds to wait before retry 1 and retry 2
 
 
 SKIP = ("image", "tts", "embedding", "live", "audio", "aqa", "imagen", "veo", "robotics", "computer-use", "latest", "exp", "tuning")
@@ -36,7 +39,8 @@ class GeminiProvider:
     name = "gemini"
 
     def __init__(self, api_key: str, model: str, max_tokens: int, timeout: float,
-                 thinking_budget: int | None = None, client: Any = None, explicit_model: bool = True) -> None:
+                 thinking_budget: int | None = None, client: Any = None, explicit_model: bool = True,
+                 retry_delays: tuple[float, ...] = RETRY_DELAYS, fallback_model: str | None = None) -> None:
         from google.genai import types  # lazy: keeps app start fast and the dependency optional
 
         self._types = types
@@ -46,6 +50,8 @@ class GeminiProvider:
             client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(timeout * 1000)))
         self._client, self._model, self._max_tokens, self._thinking = client, model, max_tokens, thinking_budget
         self._explicit, self._resolved = explicit_model, False  # auto-detect only when LLM_MODEL was left blank
+        self._delays, self._names = retry_delays, None
+        self._fallback = fallback_model if fallback_model and fallback_model != model else None
 
     def _config(self, system: str, max_tokens: int | None, json_mode: bool):
         kw: dict[str, Any] = {"system_instruction": system,
@@ -56,6 +62,11 @@ class GeminiProvider:
             kw["thinking_config"] = self._types.ThinkingConfig(thinking_budget=self._thinking)
         return self._types.GenerateContentConfig(**kw)
 
+    async def _model_names(self) -> list[str]:
+        if self._names is None:
+            self._names = usable_names([m async for m in await self._client.aio.models.list()])
+        return self._names
+
     async def _auto_model(self, exc: Exception) -> bool:
         """The default model name isn't served to this key: ask Google what is, switch to the best one. True if switched."""
         from google.genai import errors
@@ -64,11 +75,10 @@ class GeminiProvider:
             return False
         self._resolved = True  # only ever try once per process
         try:
-            names = usable_names([m async for m in await self._client.aio.models.list()])
+            choice = pick_model(await self._model_names())
         except Exception:
             log.exception("could not list Gemini models")
             return False
-        choice = pick_model(names)
         if not choice or choice == self._model:
             return False
         log.warning("Gemini model '%s' not available for this key; using '%s'. Set LLM_MODEL=%s to make this permanent.",
@@ -76,26 +86,36 @@ class GeminiProvider:
         self._model = choice
         return True
 
+    async def _alternate(self, current: str) -> str | None:
+        """A different usable model to try for this one request while `current` is overloaded."""
+        try:
+            return pick_model([n for n in await self._model_names() if n != current])
+        except Exception:
+            return None
+
+    def _plan(self) -> "_Plan":
+        return _Plan(self)
+
     async def complete(self, system: str, user: str, *, max_tokens: int | None = None, json_mode: bool = False) -> str:
-        for attempt in (1, 2):
+        plan = self._plan()
+        while True:
             try:
                 resp = await self._client.aio.models.generate_content(
-                    model=self._model, contents=user, config=self._config(system, max_tokens, json_mode))
+                    model=plan.model, contents=user, config=self._config(system, max_tokens, json_mode))
                 return _text_or_raise(resp)
             except ResumeError:
                 raise
             except Exception as exc:
-                if attempt == 1 and await self._auto_model(exc):
+                if await plan.should_retry(exc):
                     continue
-                raise _translate(exc, self._model) from exc
-        raise LLMError("Gemini request failed.")  # unreachable; keeps type-checkers happy
+                raise _translate(exc, plan.model) from exc
 
     async def stream(self, system: str, user: str, *, max_tokens: int | None = None, json_mode: bool = False) -> AsyncIterator[str]:
-        for attempt in (1, 2):
-            started = False
+        plan, started = self._plan(), False
+        while True:
             try:
                 chunks = await self._client.aio.models.generate_content_stream(
-                    model=self._model, contents=user, config=self._config(system, max_tokens, json_mode))
+                    model=plan.model, contents=user, config=self._config(system, max_tokens, json_mode))
                 async for chunk in chunks:
                     started = True
                     if chunk.text:
@@ -104,9 +124,36 @@ class GeminiProvider:
             except ResumeError:
                 raise
             except Exception as exc:
-                if attempt == 1 and not started and await self._auto_model(exc):
+                if not started and await plan.should_retry(exc):  # never retry mid-stream: the reader already has text
                     continue
-                raise _translate(exc, self._model) from exc
+                raise _translate(exc, plan.model) from exc
+
+
+class _Plan:
+    """Per-request retry state: auto-detect a missing model, back off on overload, then try one alternate model."""
+
+    def __init__(self, prov: GeminiProvider) -> None:
+        self.p, self.model, self.attempt, self.alt_tried = prov, prov._model, 0, False
+
+    async def should_retry(self, exc: Exception) -> bool:
+        from google.genai import errors
+
+        if self.model == self.p._model and await self.p._auto_model(exc):  # a 404 on the fallback must not rewrite the main model
+            self.model = self.p._model
+            return True
+        if isinstance(exc, errors.APIError) and exc.code in OVERLOAD_CODES:
+            if self.attempt < len(self.p._delays):
+                await asyncio.sleep(self.p._delays[self.attempt])
+                self.attempt += 1
+                return True
+            if not self.alt_tried and (self.p._fallback or not self.p._explicit):
+                self.alt_tried = True  # a pinned LLM_MODEL is only swapped for the fallback YOU named, never a guess
+                alt = self.p._fallback or await self.p._alternate(self.model)
+                if alt:
+                    log.warning("Gemini model '%s' is overloaded; trying '%s' for this request.", self.model, alt)
+                    self.model, self.attempt = alt, 0
+                    return True
+        return False
 
 
 def _text_or_raise(resp: Any) -> str:
@@ -134,6 +181,8 @@ def _translate(exc: Exception, model: str) -> ResumeError:
             return LLMError(f"Gemini model '{model}' wasn't found for your key. Run `python -m app.llm.list_models` and set LLM_MODEL to one it lists.")
         if code == 400:
             return LLMError(f"Gemini rejected the request: {msg[:160]}")
+        if code in OVERLOAD_CODES:
+            return LLMBusy(f"Google's Gemini service is overloaded right now ({code}). This is temporary: please try again in a minute.")
         return LLMError(f"Gemini request failed ({code} {status}).".strip())
     log.exception("gemini call failed")
     return LLMError(f"Gemini request failed: {type(exc).__name__}")
