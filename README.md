@@ -4,7 +4,7 @@ FastAPI service that extracts text from resumes (PDF / DOCX / TXT / MD), parses 
 
 ## Run locally (two terminals)
 ```bash
-# 1) backend  → https://jobfit-ai-pr4n.onrender.com
+# 1) backend  → http://localhost:8000/docs
 cd backend && python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt && cp .env.example .env
 uvicorn app.main:app --reload          # SQLite tables are created automatically in development
@@ -21,6 +21,27 @@ cp .env.example .env        # set POSTGRES_PASSWORD and JWT_SECRET (python -c "i
 docker compose up --build   # app at http://localhost:8080
 ```
 The backend container runs `alembic upgrade head` on start. The app refuses to boot in production with a weak `JWT_SECRET`.
+
+## Deploy on Render (backend + frontend as two services)
+`render.yaml` describes everything: **New > Blueprint**, pick your repo, then fill in the values it asks for. Or create the services by hand:
+
+**Backend: Web Service**
+- Root directory `backend`, runtime Python, build `pip install -r requirements.txt`
+- Start: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"`
+- Environment: `APP_ENV=production`, `JWT_SECRET` (32+ random characters), `DATABASE_URL` (your Render Postgres connection string; the `postgres://` form is accepted), `EMBEDDING_BACKEND=tfidf`, `PYTHON_VERSION=3.12.8`, `GEMINI_API_KEY`
+- `FRONTEND_URL=https://<your-frontend>.onrender.com` and `CORS_ORIGINS=["https://<your-frontend>.onrender.com"]` (a JSON list; without this the browser blocks every call)
+
+**Frontend: Static Site**
+- Root directory `frontend`, build `npm install && npm run build`, publish directory `dist`
+- Environment: `VITE_API_URL=https://<your-backend>.onrender.com`. It is read **at build time**, so after changing it use *Manual Deploy > Clear build cache & deploy*.
+- Redirects/Rewrites: add a **Rewrite** from `/*` to `/index.html`. Without it, refreshing `/analyze` or opening an emailed `/reset?token=...` link shows "Not Found".
+
+**Troubleshooting**
+- *"Not Found" or "couldn't find its API" on upload:* `VITE_API_URL` is missing or was set after the last build. Set it and redeploy the frontend.
+- *Browser console shows a CORS error:* `CORS_ORIGINS` doesn't exactly match the frontend address (https, no trailing slash).
+- *First request after a quiet spell takes ~a minute:* free web services sleep when idle.
+- Check the current limits of Render's free tiers (sleeping, database lifetime) before relying on them.
+- With no SMTP configured, verification and reset links are written to the backend's **Logs** tab instead of being emailed.
 
 ## Tests and CI
 ```bash

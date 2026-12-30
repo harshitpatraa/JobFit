@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,10 +9,7 @@ class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     log_level: str = "INFO"
     max_upload_mb: int = 5
-    cors_origins: list[str] = [
-        "http://localhost:5173",
-        "https://jobfit-1-x88w.onrender.com"
-        ]
+    cors_origins: list[str] = ["http://localhost:5173"]
     embedding_backend: str = "auto"  # auto | minilm | tfidf
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     max_jd_chars: int = 20000
@@ -38,6 +35,16 @@ class Settings(BaseSettings):
     mail_from: str = "Resume Analyzer <no-reply@localhost>"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("database_url")
+    @classmethod
+    def _postgres_driver(cls, v: str) -> str:
+        # Render/Heroku hand out "postgres://..." or "postgresql://..."; SQLAlchemy would then look for the
+        # psycopg2 driver, which this project doesn't install. Pin the psycopg 3 driver we do ship.
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+psycopg://" + v[len(prefix):]
+        return v
 
     @model_validator(mode="after")
     def _prod_safety(self) -> "Settings":

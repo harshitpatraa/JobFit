@@ -1,0 +1,51 @@
+# Render Blueprint: New > Blueprint > pick this repo. After the first deploy fill in the 3 values marked "sync: false"
+# (Render asks for them), then redeploy the frontend once the backend URL is known. See README "Deploy on Render".
+databases:
+  - name: resume-db
+    databaseName: resume_analyzer
+    user: resume
+    plan: free
+
+services:
+  - type: web
+    name: resume-analyzer-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # migrations first, then serve; trust Render's proxy headers so rate limiting sees real client IPs
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: resume-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: EMBEDDING_BACKEND
+        value: tfidf
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FRONTEND_URL          # e.g. https://resume-analyzer-web.onrender.com
+        sync: false
+      - key: CORS_ORIGINS          # JSON list, e.g. ["https://resume-analyzer-web.onrender.com"]
+        sync: false
+
+  - type: web
+    name: resume-analyzer-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_URL          # e.g. https://resume-analyzer-api.onrender.com  (read at BUILD time)
+        sync: false
+    routes:
+      - type: rewrite              # lets /analyze, /history, /reset?token=... load on refresh instead of 404
+        source: /*
+        destination: /index.html

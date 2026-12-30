@@ -1,11 +1,14 @@
 import axios, { AxiosError } from "axios";
 import type { AIFeedback, AnalysisResponse, Comparison, HistoryItem, InterviewSet, MatchResult, RewriteResult, SavedAnalysis, User } from "./types";
 
-const BASE: string =
-  import.meta.env.VITE_API_URL ??
-  "http://localhost:8000";
-
-console.log("API BASE URL:", BASE);
+/** Accepts "https://api.example.com", "api.example.com" or the full ".../api/v1" and returns a working base URL. */
+export function apiBase(raw?: string): string {
+  const v = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!v) return "/api/v1";
+  const abs = /^https?:\/\//i.test(v) || v.startsWith("/") ? v : `https://${v}`;
+  return /\/api\/v1$/.test(abs) ? abs : `${abs}/api/v1`;
+}
+const BASE: string = apiBase(import.meta.env.VITE_API_URL);
 const http = axios.create({ baseURL: BASE, timeout: 120_000 });
 
 // ---- auth token (kept in localStorage; see README for the XSS trade-off vs httpOnly cookies) ----
@@ -32,6 +35,10 @@ export function toApiError(e: unknown): ApiError {
   const err = e as AxiosError<{ error?: string; message?: string; detail?: unknown }>;
   if (err.response) {
     const d = err.response.data;
+    const raw: unknown = err.response.data;
+    const wrongHost = typeof raw === "string" && raw.trimStart().startsWith("<"); // an HTML page answered, not our API
+    if (wrongHost || err.response.status === 405 || (err.response.status === 404 && (d as { detail?: unknown })?.detail === "Not Found"))
+      return { code: "api_unreachable", message: `The app couldn't find its API at ${err.config?.baseURL ?? "/api/v1"}. If the frontend is hosted separately from the backend, set VITE_API_URL to the backend's address and rebuild.` };
     if (d?.error && d?.message) return { code: d.error, message: d.message };
     if (typeof d?.detail === "string") return { code: "bad_request", message: d.detail };
     if (Array.isArray(d?.detail)) {  // FastAPI validation errors: surface the first specific problem
