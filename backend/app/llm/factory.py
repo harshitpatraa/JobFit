@@ -11,11 +11,11 @@ KEY_ENV = {"gemini": "GEMINI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
 
 @lru_cache(maxsize=4)
 def _build(provider: str, key: str, model: str, max_tokens: int, timeout: float, thinking: int | None,
-           explicit_model: bool = True, fallback: str | None = None) -> LLMProvider:
+           explicit_model: bool = True, fallback: str | None = None, strict: bool = False) -> LLMProvider:
     if provider == "gemini":
         from app.llm.gemini import GeminiProvider
 
-        return GeminiProvider(key, model, max_tokens, timeout, thinking, explicit_model=explicit_model, fallback_model=fallback)
+        return GeminiProvider(key, model, max_tokens, timeout, thinking, explicit_model=explicit_model, fallback_model=fallback, strict_model=strict)
     from app.llm.claude import ClaudeProvider  # needs `pip install anthropic`
 
     return ClaudeProvider(key, model, max_tokens, timeout)
@@ -31,4 +31,4 @@ def get_llm() -> LLMProvider:
     if not key:
         raise LLMNotConfigured(f"AI features need {KEY_ENV[provider]}. Set it in backend/.env and restart the server.")
     return _build(provider, key, s.llm_model or DEFAULT_MODELS[provider], s.llm_max_tokens,
-                  s.llm_timeout_seconds, s.llm_thinking_budget, bool(s.llm_model), (s.llm_fallback_model or None))
+                  s.llm_timeout_seconds, s.llm_thinking_budget, bool(s.llm_model), (s.llm_fallback_model or None), s.llm_strict_model)

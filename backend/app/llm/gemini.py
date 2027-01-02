@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import re
+import time
 from typing import Any, AsyncIterator
 
 from app.core.errors import LLMBusy, LLMError, LLMNotConfigured, LLMRateLimited, ResumeError
@@ -13,7 +14,8 @@ log = logging.getLogger(__name__)
 HEADROOM = 3
 HARD_CAP = 65_000
 OVERLOAD_CODES = {500, 502, 503, 504}   # transient server-side trouble worth retrying
-RETRY_DELAYS = (1.5, 4.0)               # seconds to wait before retry 1 and retry 2
+RETRY_DELAYS = (1.5, 4.0, 8.0)          # seconds to wait before retries 1, 2 and 3
+COOLDOWN = 60.0                         # after a model stays overloaded, skip straight to the alternative for this long
 
 
 SKIP = ("image", "tts", "embedding", "live", "audio", "aqa", "imagen", "veo", "robotics", "computer-use", "latest", "exp", "tuning")
@@ -40,7 +42,8 @@ class GeminiProvider:
 
     def __init__(self, api_key: str, model: str, max_tokens: int, timeout: float,
                  thinking_budget: int | None = None, client: Any = None, explicit_model: bool = True,
-                 retry_delays: tuple[float, ...] = RETRY_DELAYS, fallback_model: str | None = None) -> None:
+                 retry_delays: tuple[float, ...] = RETRY_DELAYS, fallback_model: str | None = None,
+                 strict_model: bool = False) -> None:
         from google.genai import types  # lazy: keeps app start fast and the dependency optional
 
         self._types = types
@@ -52,6 +55,9 @@ class GeminiProvider:
         self._explicit, self._resolved = explicit_model, False  # auto-detect only when LLM_MODEL was left blank
         self._delays, self._names = retry_delays, None
         self._fallback = fallback_model if fallback_model and fallback_model != model else None
+        self._strict = strict_model                  # True: never swap models on overload unless a fallback was named
+        self._cool: dict[str, float] = {}            # model -> time until which it is considered overloaded
+        self._last_alt: str | None = None
 
     def _config(self, system: str, max_tokens: int | None, json_mode: bool):
         kw: dict[str, Any] = {"system_instruction": system,
@@ -130,10 +136,13 @@ class GeminiProvider:
 
 
 class _Plan:
-    """Per-request retry state: auto-detect a missing model, back off on overload, then try one alternate model."""
+    """Per-request retry state: auto-detect a missing model, back off on overload, then try one other model."""
 
     def __init__(self, prov: GeminiProvider) -> None:
-        self.p, self.model, self.attempt, self.alt_tried = prov, prov._model, 0, False
+        self.p, self.model, self.attempt, self.switched, self.next_model = prov, prov._model, 0, False, None
+        if prov._last_alt and prov._cool.get(prov._model, 0) > time.monotonic():
+            # The main model was overloaded moments ago: go straight to the alternative instead of making the user wait again.
+            self.model, self.next_model = prov._last_alt, prov._model
 
     async def should_retry(self, exc: Exception) -> bool:
         from google.genai import errors
@@ -146,11 +155,14 @@ class _Plan:
                 await asyncio.sleep(self.p._delays[self.attempt])
                 self.attempt += 1
                 return True
-            if not self.alt_tried and (self.p._fallback or not self.p._explicit):
-                self.alt_tried = True  # a pinned LLM_MODEL is only swapped for the fallback YOU named, never a guess
-                alt = self.p._fallback or await self.p._alternate(self.model)
+            if not self.switched and (self.next_model or self.p._fallback or not self.p._strict):
+                self.switched = True
+                alt = self.next_model or self.p._fallback or await self.p._alternate(self.model)
                 if alt:
                     log.warning("Gemini model '%s' is overloaded; trying '%s' for this request.", self.model, alt)
+                    if self.model == self.p._model:  # remember, so the next requests don't each wait through the retries again
+                        self.p._cool[self.model] = time.monotonic() + COOLDOWN
+                        self.p._last_alt = alt
                     self.model, self.attempt = alt, 0
                     return True
         return False

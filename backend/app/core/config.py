@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     anthropic_api_key: str | None = None  # only used when LLM_PROVIDER=claude
     llm_model: str | None = None  # blank = provider default (see app/llm/factory.py)
+    llm_strict_model: bool = False  # True: a pinned LLM_MODEL is never swapped on overload (unless LLM_FALLBACK_MODEL is set)
     llm_fallback_model: str | None = None  # Gemini only: tried when the main model stays overloaded (503)
     llm_thinking_budget: int | None = None  # Gemini only; 0 turns thinking off on models that allow it
     llm_max_tokens: int = 4000

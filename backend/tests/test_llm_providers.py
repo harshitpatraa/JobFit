@@ -261,33 +261,14 @@ class FlakyModels:
         return gen()
 
 
-def flaky(models, explicit):
+def flaky(models, explicit, strict=False):
     return GeminiProvider("k", "gemini-3.5-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)),
-                          explicit_model=explicit, retry_delays=(0, 0))
+                          explicit_model=explicit, retry_delays=(0, 0), strict_model=strict)
 
 
 def test_brief_overload_is_retried_transparently():
     m = FlakyModels(fail_first=2)
     assert run(flaky(m, explicit=True).complete("s", "u")) == "recovered"
-    assert m.used == ["gemini-3.5-flash"] * 3 and m.list_calls == 0
-
-
-def test_persistent_overload_switches_to_another_model_for_that_request_only():
-    m = FlakyModels(bad={"gemini-3.5-flash"})
-    p = flaky(m, explicit=False)
-    assert run(p.complete("s", "u")) == "recovered"
-    assert m.used == ["gemini-3.5-flash"] * 3 + ["gemini-2.5-flash"]          # 1 try + 2 retries, then the alternate
-    assert p._model == "gemini-3.5-flash"                                     # not sticky: the primary may recover
-    m.used.clear()
-    run(p.complete("s", "u"))
-    assert m.used[0] == "gemini-3.5-flash"
-
-
-def test_explicit_model_is_not_swapped_and_user_gets_a_friendly_message():
-    m = FlakyModels(bad={"gemini-3.5-flash"})
-    with pytest.raises(LLMBusy, match="try again in a minute") as ei:
-        run(flaky(m, explicit=True).complete("s", "u"))
-    assert ei.value.status_code == 503 and ei.value.code == "llm_busy"
     assert m.used == ["gemini-3.5-flash"] * 3 and m.list_calls == 0
 
 
@@ -331,22 +312,15 @@ def test_stream_retries_only_before_the_first_chunk():
 
 
 # ---------- pinned model + named fallback ----------
-def pinned(models, fallback):
+def pinned(models, fallback, strict=False):
     return GeminiProvider("k", "gemini-3.8-flash", 1000, 30, client=SimpleNamespace(aio=SimpleNamespace(models=models)),
-                          explicit_model=True, retry_delays=(0, 0), fallback_model=fallback)
+                          explicit_model=True, retry_delays=(0, 0), fallback_model=fallback, strict_model=strict)
 
 
 def test_pinned_model_uses_the_named_fallback_when_overloaded():
     m = FlakyModels(bad={"gemini-3.8-flash"})
     assert run(pinned(m, "gemini-2.5-flash-lite").complete("s", "u")) == "recovered"
     assert m.used == ["gemini-3.8-flash"] * 3 + ["gemini-2.5-flash-lite"] and m.list_calls == 0  # no guessing, no listing
-
-
-def test_pinned_model_without_fallback_still_never_swaps():
-    m = FlakyModels(bad={"gemini-3.8-flash"})
-    with pytest.raises(LLMBusy):
-        run(pinned(m, None).complete("s", "u"))
-    assert set(m.used) == {"gemini-3.8-flash"}
 
 
 def test_fallback_also_overloaded_ends_politely_and_same_name_fallback_is_ignored():
@@ -377,4 +351,59 @@ def test_factory_passes_the_fallback_through(monkeypatch):
         monkeypatch.setattr(s, k, v)
     llm = factory.get_llm()
     assert llm._model == "gemini-3.8-flash" and llm._explicit and llm._fallback == "gemini-2.5-flash-lite"
+    factory._build.cache_clear()
+
+
+# ---------- default = resilient; strict = opt-in ----------
+def test_pinned_model_without_fallback_now_switches_automatically_by_default():
+    m = FlakyModels(bad={"gemini-3.8-flash"}, available=("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"))
+    assert run(pinned(m, None).complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-3.8-flash"] * 3 + ["gemini-2.5-flash"]
+
+
+def test_strict_mode_keeps_a_pinned_model_pinned_and_gives_a_friendly_message():
+    m = FlakyModels(bad={"gemini-3.5-flash"})
+    with pytest.raises(LLMBusy, match="try again in a minute") as ei:
+        run(flaky(m, explicit=True, strict=True).complete("s", "u"))
+    assert ei.value.status_code == 503 and ei.value.code == "llm_busy"
+    assert m.used == ["gemini-3.5-flash"] * 3 and m.list_calls == 0
+    with pytest.raises(LLMBusy):
+        run(pinned(FlakyModels(bad={"gemini-3.8-flash"}), None, strict=True).complete("s", "u"))
+
+
+def test_strict_mode_still_honours_a_fallback_you_named():
+    m = FlakyModels(bad={"gemini-3.8-flash"})
+    assert run(pinned(m, "gemini-2.5-flash-lite", strict=True).complete("s", "u")) == "recovered"
+    assert m.used[-1] == "gemini-2.5-flash-lite"
+
+
+def test_after_an_overload_the_next_requests_skip_the_wait_and_recover_later():
+    m = FlakyModels(bad={"gemini-3.5-flash"})
+    p = flaky(m, explicit=False)
+    run(p.complete("s", "u"))                       # 3 failures on the primary, then the alternate works
+    assert m.used.count("gemini-3.5-flash") == 3
+    m.used.clear()
+    assert run(p.complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-2.5-flash"]           # cooldown: straight to the alternative, zero wasted attempts
+    p._cool["gemini-3.5-flash"] = 0                 # cooldown over (and pretend the primary healed)
+    m.bad.clear(); m.used.clear()
+    run(p.complete("s", "u"))
+    assert m.used == ["gemini-3.5-flash"]           # back to the preferred model
+
+
+def test_during_cooldown_if_the_alternative_is_overloaded_the_main_model_gets_another_chance():
+    m = FlakyModels(bad={"gemini-3.5-flash"})
+    p = flaky(m, explicit=False)
+    run(p.complete("s", "u"))
+    m.bad.clear(); m.bad.add("gemini-2.5-flash"); m.used.clear()     # roles reversed
+    assert run(p.complete("s", "u")) == "recovered"
+    assert m.used == ["gemini-2.5-flash"] * 3 + ["gemini-3.5-flash"]
+
+
+def test_factory_wires_strict_mode(monkeypatch):
+    s = get_settings()
+    factory._build.cache_clear()
+    for k, v in (("gemini_api_key", "x"), ("llm_provider", "gemini"), ("llm_model", "gemini-3.8-flash"), ("llm_fallback_model", None), ("llm_strict_model", True)):
+        monkeypatch.setattr(s, k, v)
+    assert factory.get_llm()._strict is True
     factory._build.cache_clear()
